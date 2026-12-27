@@ -1,0 +1,33 @@
+/* Right-to-left text (components/md-direction.ts, text-direction.ts). Every
+ * rule needs right-to-left content, so left-to-right pages are unaffected. */
+.lh-rtl { direction: rtl; }
+:is(.lh-rtl, [dir="rtl"]) :is(p, h1, h2, h3, h4, h5, h6, li, th, td):not([align], [style*="text-align"]) { text-align: start; }
+:is(.lh-rtl, [dir="rtl"]) .lh-bidi-plain:not([align], [style*="text-align"]) { text-align: right; }
+.lh-bidi-plain { unicode-bidi: plaintext; }
+/* Code, math and diagrams keep their own order and side. */
+:is(.lh-rtl, [dir="rtl"]) :is(.katex, code, [data-streamdown="inline-code"]) { direction: ltr; unicode-bidi: isolate; }
+:is(.lh-rtl, [dir="rtl"]) :is([data-testid="md-code"], [data-testid="md-mermaid"], [data-testid="md-math"], pre) { direction: ltr; text-align: left; }
+/* Physical insets above, mirrored. */
+.lh-prose :is(ul, ol)[dir="rtl"], .lh-prose [dir="rtl"] :is(ul, ol) {
+	padding-left: 0;
+	padding-right: var(--lh-md-list-inset);
+}
+blockquote[data-streamdown="blockquote"][dir="rtl"] {
+	border-left: 0;
+	border-right: 4px solid var(--border);
+	padding-left: 0;
+	padding-right: var(--lh-md-quote-inset);
+}
+[data-testid="md-table"][dir="rtl"] > :first-child:not(:only-child) { right: auto; left: calc(var(--spacing) * 1); }
+/* An answer option follows its label: letter and mark on the reading side. */
+[data-question-options]:has(.lh-rtl) :is([role="radio"], [role="checkbox"], [data-kbdrow]),
+div:has(> div > [data-answered-option-label] > .lh-rtl) > div { direction: rtl; text-align: start; }
+/* An English or math-only option among right-to-left ones: their side, its order. */
+[data-question-options]:has(.lh-rtl) .lh-prose:not(.lh-rtl) p,
+div:has(> div > [data-answered-option-label] > .lh-rtl) .lh-prose:not(.lh-rtl) p { unicode-bidi: plaintext; text-align: right; }
+/* The one-line teaser keeps its left-anchored overflow measurement. */
+[data-question-preview] p { unicode-bidi: plaintext; }
+[data-testid="md-table"][dir="rtl"] [data-streamdown="table"] :is(th, td):not(:first-child) {
+	border-left: 0;
+	border-right: 1px solid var(--border);
+}

@@ -1,0 +1,205 @@
+name: Build RTL version
+
+# Checks the original LearnHarness every day. When it has a new release, adds the
+# right-to-left support in rtl/ to it, builds the Windows installer and publishes it here.
+on:
+  schedule:
+    - cron: "23 3 * * *"
+  push:
+    branches: [main]
+    paths: ["rtl/**", ".github/workflows/build.yml"]
+  workflow_dispatch:
+    inputs:
+      rebuild:
+        description: Build again even if this version is already published
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-rtl
+  cancel-in-progress: false
+
+env:
+  UPSTREAM: amosblomqvist/learnharness
+  NEXT_TELEMETRY_DISABLED: "1"
+
+jobs:
+  check:
+    name: Look for a new version
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.find.outputs.tag }}
+      build: ${{ steps.find.outputs.build }}
+    steps:
+      - id: find
+        env:
+          GH_TOKEN: ${{ github.token }}
+          # A change to rtl/ rebuilds the current version too.
+          REBUILD: ${{ inputs.rebuild || github.event_name == 'push' }}
+        run: |
+          tag=$(gh api "repos/$UPSTREAM/releases/latest" --jq .tag_name)
+          [[ "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Unexpected release tag: $tag"; exit 1; }
+          published=$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name')
+          build=true
+          if grep -qxF "$tag" <<< "$published" && [[ "$REBUILD" != "true" ]]; then build=false; fi
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "build=$build" >> "$GITHUB_OUTPUT"
+          echo "Original: $tag - build: $build" >> "$GITHUB_STEP_SUMMARY"
+
+  # Runs the original project's code, so it gets a read-only token.
+  build:
+    name: Build Windows installer
+    needs: check
+    if: needs.check.outputs.build == 'true'
+    runs-on: windows-2025
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Same line endings on every system.
+      - run: git config --global core.autocrlf false
+      - uses: actions/checkout@v7
+        with:
+          path: rtl
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ env.UPSTREAM }}
+          ref: ${{ needs.check.outputs.tag }}
+          path: app
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: app/package-lock.json
+      - name: Add right-to-left support
+        run: node rtl/rtl/apply.mjs app app/dist-rtl-skipped.txt
+      - name: Take in-app updates from this repository
+        working-directory: app
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const [owner, repo] = process.env.GITHUB_REPOSITORY.split("/");
+            const file = "electron-builder.yml";
+            const before = fs.readFileSync(file, "utf8");
+            const after = before
+              .replace(/^(\s+owner:) amosblomqvist\s*$/m, `$1 "${owner}"`)
+              .replace(/^(\s+repo:) learnharness\s*$/m, `$1 "${repo}"`);
+            if (!after.includes(`owner: "${owner}"`) || !after.includes(`repo: "${repo}"`)) {
+              throw new Error("Update feed not found in " + file);
+            }
+            fs.writeFileSync(file, after);
+          '
+      - run: npm ci
+        working-directory: app
+      - run: npm run plugins:setup
+        working-directory: app
+      - name: Right-to-left tests
+        working-directory: app
+        run: npx tsx --test tests/text-direction.test.tsx
+        env:
+          NODE_ENV: test
+      - run: npm run build
+        working-directory: app
+      - run: node scripts/smoke-provider-runtime.mjs
+        working-directory: app
+      - run: node scripts/build-server.mjs
+        working-directory: app
+      - run: node scripts/smoke-server.mjs --electron
+        working-directory: app
+      - run: npx electron-builder --win --x64 --publish never
+        working-directory: app
+      - name: Check the packaged app
+        working-directory: app
+        run: |
+          cat dist/win-unpacked/resources/app-update.yml
+          grep -qE "^owner: ['\"]?${GITHUB_REPOSITORY%%/*}['\"]?\s*$" dist/win-unpacked/resources/app-update.yml
+          grep -rqF "lh-rtl" dist/win-unpacked/resources/server/standalone/.next/static
+          test -f dist/latest.yml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: installer
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            app/dist/*-setup.exe
+            app/dist/*-setup.exe.blockmap
+            app/dist/latest.yml
+      - uses: actions/upload-artifact@v7
+        with:
+          name: skipped
+          retention-days: 7
+          path: app/dist-rtl-skipped.txt
+
+  publish:
+    name: Publish release
+    needs: [check, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v7
+        with:
+          name: installer
+          path: installer
+      - uses: actions/download-artifact@v7
+        with:
+          name: skipped
+          path: skipped
+      - name: Record the version
+        run: |
+          echo "$TAG" > LAST_BUILT_VERSION
+          git add LAST_BUILT_VERSION
+          if ! git diff --cached --quiet; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git commit -m "Built $TAG"
+            git push
+          fi
+      - name: Publish
+        run: |
+          {
+            echo "LearnHarness ${TAG#v} with right-to-left (Persian) text. Unofficial build."
+            echo
+            echo "Source: https://github.com/$UPSTREAM/tree/$TAG plus rtl/ in this repository. License: AGPL-3.0."
+            if [[ -s skipped/dist-rtl-skipped.txt ]]; then
+              printf '\nStill left-to-right in this version:\n\n'
+              cat skipped/dist-rtl-skipped.txt
+            fi
+          } > notes.md
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" installer/* --clobber
+            gh release edit "$TAG" --notes-file notes.md
+          else
+            gh release create "$TAG" installer/* --target "$(git rev-parse HEAD)" --title "LearnHarness ${TAG#v} RTL" --notes-file notes.md
+          fi
+
+  report:
+    name: Report a failed build
+    needs: [check, build, publish]
+    if: failure()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      issues: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      TAG: ${{ needs.check.outputs.tag }}
+    steps:
+      - run: |
+          title="RTL build failed: ${TAG:-version check}"
+          open=$(gh issue list --state open --limit 100 --json title --jq '.[].title')
+          grep -qxF "$title" <<< "$open" || gh issue create --title "$title" \
+            --body "The code in rtl/ may need updating for this version. The last published version still works. Log: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
